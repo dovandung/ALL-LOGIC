@@ -161,6 +161,42 @@ static const struct ch32_samplerate_entry ch32_hw_rates[] = {
 };
 
 /*
+ * WeAct Studio Logic Analyzer V2: the same commands, but its firmware has its
+ * own rate table from index 0x12 down (WeAct's driver, wch-ch32h417/protocol.c:
+ * 30 / 20 / 16 / 12 / 8 / 6 / 4 MS/s, 25 entries). With the table above, 25 MS/s
+ * was really 30 and 10 MS/s really 12 on that board, with nothing to show it.
+ * The board is told apart by its serial number, which begins with "b5".
+ */
+static const struct ch32_samplerate_entry ch32_weact_rates[] = {
+	{ 0x00, SR_MHZ(200) },
+	{ 0x01, SR_MHZ(187) + SR_KHZ(500) },
+	{ 0x02, SR_MHZ(175) },
+	{ 0x03, SR_MHZ(162) + SR_KHZ(500) },
+	{ 0x04, SR_MHZ(156) + SR_KHZ(250) },
+	{ 0x05, SR_MHZ(150) },
+	{ 0x06, SR_MHZ(137) + SR_KHZ(500) },
+	{ 0x07, SR_MHZ(125) },
+	{ 0x08, SR_MHZ(112) + SR_KHZ(500) },
+	{ 0x09, SR_MHZ(100) },
+	{ 0x0a, SR_MHZ(93) + SR_KHZ(750) },
+	{ 0x0b, SR_MHZ(87) + SR_KHZ(500) },
+	{ 0x0c, SR_MHZ(81) + SR_KHZ(250) },
+	{ 0x0d, SR_MHZ(78) + SR_KHZ(125) },
+	{ 0x0e, SR_MHZ(75) },
+	{ 0x0f, SR_MHZ(68) + SR_KHZ(750) },
+	{ 0x10, SR_MHZ(50) },
+	{ 0x11, SR_MHZ(40) },
+	{ 0x12, SR_MHZ(30) },
+	{ 0x13, SR_MHZ(20) },
+	{ 0x14, SR_MHZ(16) },
+	{ 0x15, SR_MHZ(12) },
+	{ 0x16, SR_MHZ(8) },
+	{ 0x17, SR_MHZ(6) },
+	{ 0x18, SR_MHZ(4) },
+};
+#define CH32_WEACT_SERIAL_PREFIX "b5"
+
+/*
  * 8 channel rates above 200 MS/s (USB3 only): firmware version 3 and later
  * (SOFTWARE_VERSION 0x03, logic_sys 0x18..0x1B: PLL 300 / 275 / 250 /
  * 225 MHz with the UHSIF clock undivided, DIV1).
@@ -309,6 +345,7 @@ struct ch32_context {
 	int is_loop;           /* 1 = rolling/loop: keep streaming past limit */
 	enum libusb_speed usb_speed; /* actual link speed */
 	uint16_t usb_pid;            /* 0x5537 USB2 / 0x5538 USB3 */
+	int is_weact;                /* WeAct Logic Analyzer V2: its own rate table */
 
 	/* HSADC / ANALOG: always 10-bit, max 20 MS/s */
 	uint8_t adc_bit;       /* always ADC_BIT_10 */
@@ -376,9 +413,24 @@ static struct sr_dev_driver *di = &ch32_driver_info;
 
 /* -------------------- helpers -------------------- */
 
-static uint64_t ch32_hw_min_rate(void)
+/* The rate table of this device's firmware. */
+static const struct ch32_samplerate_entry *ch32_rate_table(
+		const struct ch32_context *devc, unsigned int *count)
 {
-	return ch32_hw_rates[ARRAY_SIZE(ch32_hw_rates) - 1].rate;
+	if (devc && devc->is_weact) {
+		*count = ARRAY_SIZE(ch32_weact_rates);
+		return ch32_weact_rates;
+	}
+	*count = ARRAY_SIZE(ch32_hw_rates);
+	return ch32_hw_rates;
+}
+
+static uint64_t ch32_hw_min_rate(const struct ch32_context *devc)
+{
+	unsigned int n;
+	const struct ch32_samplerate_entry *t = ch32_rate_table(devc, &n);
+
+	return t[n - 1].rate;
 }
 
 /* Chip supports USB3; warn if plugged into USB2-only port. */
@@ -402,7 +454,8 @@ static int ch32_is_usb3_link(const struct ch32_context *devc)
 /* 8 channel rates above 200 MS/s available (USB3, 8 ch, firmware >= 3) */
 static int ch32_fast8_ok(const struct ch32_context *devc)
 {
-	return devc && devc->logic_bit == 8 &&
+	/* not on the WeAct board: there 0x18 is 4 MS/s, whatever its version */
+	return devc && devc->logic_bit == 8 && !devc->is_weact &&
 	       devc->sw_ver >= CH32_FW_FAST8_VERSION && ch32_is_usb3_link(devc);
 }
 
@@ -523,8 +576,10 @@ static void ch32_update_usb_speed(struct ch32_context *devc)
 static void ch32_map_samplerate(struct ch32_context *devc, uint64_t want)
 {
 	unsigned int i;
+	unsigned int n_rates;
+	const struct ch32_samplerate_entry *rates = ch32_rate_table(devc, &n_rates);
 	uint8_t best_sys = 0x17;
-	uint64_t best_hw = ch32_hw_min_rate();
+	uint64_t best_hw = ch32_hw_min_rate(devc);
 	uint64_t best_eff = CH32_UI_RATE_MIN;
 	uint64_t best_err = UINT64_MAX;
 	int best_n = 1;
@@ -555,7 +610,13 @@ static void ch32_map_samplerate(struct ch32_context *devc, uint64_t want)
 				best_eff = eff;
 			}
 		}
-		devc->logic_sys = 0x17;
+		/*
+		 * Our firmware ignores the index on USB2 (fixed clock). WeAct's
+		 * takes it as an index into a USB2 table whose entry 0 is that
+		 * same top rate (40 MS/s at 8 bit, 20 MS/s at 16 bit), as its own
+		 * driver uses it. Not tested on a USB2 port.
+		 */
+		devc->logic_sys = devc->is_weact ? 0x00 : 0x17;
 		devc->hw_samplerate = best_hw;
 		devc->decimate_n = best_n;
 		devc->samplerate = best_eff;
@@ -565,7 +626,7 @@ static void ch32_map_samplerate(struct ch32_context *devc, uint64_t want)
 
 	/* USB3: try every firmware rate × integer N (the 8 channel rates
 	 * above 200 MS/s first, when the firmware has them) */
-	for (i = 0; i < ARRAY_SIZE(ch32_fast8_rates) + ARRAY_SIZE(ch32_hw_rates); i++) {
+	for (i = 0; i < ARRAY_SIZE(ch32_fast8_rates) + n_rates; i++) {
 		const struct ch32_samplerate_entry *ent;
 		uint64_t hw;
 		int max_n, n;
@@ -575,7 +636,7 @@ static void ch32_map_samplerate(struct ch32_context *devc, uint64_t want)
 				continue;
 			ent = &ch32_fast8_rates[i];
 		} else {
-			ent = &ch32_hw_rates[i - ARRAY_SIZE(ch32_fast8_rates)];
+			ent = &rates[i - ARRAY_SIZE(ch32_fast8_rates)];
 		}
 		hw = ent->rate;
 
@@ -2099,6 +2160,25 @@ static int hw_dev_open(struct sr_dev_inst *sdi)
 		devc->sw_ver = rsp[3];
 		devc->hw_ver = rsp[4];
 		sr_info("CH32 version sw=%u hw=%u", devc->sw_ver, devc->hw_ver);
+	}
+
+	/* WeAct Logic Analyzer V2 (serial number "b5..."): its own rate table */
+	{
+		struct libusb_device_descriptor des;
+		unsigned char serial[64];
+
+		devc->is_weact = 0;
+		serial[0] = 0;
+		if (libusb_get_device_descriptor(devc->usb_dev, &des) == 0 &&
+		    des.iSerialNumber &&
+		    libusb_get_string_descriptor_ascii(devc->devhdl,
+				des.iSerialNumber, serial, sizeof(serial)) > 0 &&
+		    g_ascii_strncasecmp((const char *)serial,
+				CH32_WEACT_SERIAL_PREFIX,
+				strlen(CH32_WEACT_SERIAL_PREFIX)) == 0)
+			devc->is_weact = 1;
+		sr_info("CH32 serial=\"%s\" rate table: %s", serial,
+			devc->is_weact ? "WeAct Logic Analyzer V2" : "CH32H417");
 	}
 
 	/* Re-read speed after open (product string more reliable with handle). */
