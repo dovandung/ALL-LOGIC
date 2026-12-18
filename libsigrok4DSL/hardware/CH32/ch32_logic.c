@@ -905,8 +905,40 @@ static uint16_t ch32_vth_to_dac(double v)
 	return ch32_vth_mv_to_dac[mv];
 }
 
+/*
+ * WeAct Logic Analyzer V2: command 0xA1 takes the supply of the input pins in
+ * 0.1 V (10..33) with bit 15 set, not a DAC number. The setting is the
+ * threshold at the pins, 0.60 V (supply 1.0 V) to 1.50 V (supply 3.3 V), on
+ * the straight line between those two points that WeAct measured (their
+ * driver, wch-ch32h417/api.c).
+ */
+#define CH32_WEACT_VTH_MIN_V   0.60
+#define CH32_WEACT_VTH_MAX_V   1.50
+
+static uint16_t ch32_weact_vth_code(double v)
+{
+	double supply = 1.0 + (v - CH32_WEACT_VTH_MIN_V) * (3.3 - 1.0) /
+			(CH32_WEACT_VTH_MAX_V - CH32_WEACT_VTH_MIN_V);
+	int code = (int)(supply * 10.0 + 0.5);
+
+	if (code < 10)
+		code = 10;
+	if (code > 33)
+		code = 33;
+	return (uint16_t)(0x8000 | code);
+}
+
 static void ch32_set_vth(struct ch32_context *devc, double v)
 {
+	if (devc->is_weact) {
+		if (v > CH32_WEACT_VTH_MAX_V)
+			v = CH32_WEACT_VTH_MAX_V;
+		if (v < CH32_WEACT_VTH_MIN_V)
+			v = CH32_WEACT_VTH_MIN_V;
+		devc->vth = v;
+		devc->logic_level = ch32_weact_vth_code(v);
+		return;
+	}
 	if (v > CH32_VTH_MAX_V)
 		v = CH32_VTH_MAX_V;
 	if (v < CH32_VTH_MIN_V)
@@ -919,12 +951,18 @@ static int ch32_apply_level(struct ch32_context *devc)
 {
 	uint8_t p[2];
 
-	/* keep DAC in sync with current vth */
-	devc->logic_level = ch32_vth_to_dac(devc->vth);
+	/* keep the value sent in sync with the current vth (and, on the WeAct
+	 * board, the vth inside that board's range) */
+	ch32_set_vth(devc, devc->vth);
 	p[0] = (uint8_t)(devc->logic_level >> 8);
 	p[1] = (uint8_t)(devc->logic_level & 0xff);
-	sr_info("VTH apply: %.3f V → DAC %u (HSADC0 cal LUT)",
-		devc->vth, (unsigned)devc->logic_level);
+	if (devc->is_weact)
+		sr_info("VTH apply: %.3f V → pin supply %.1f V (WeAct, 0x%04x)",
+			devc->vth, (devc->logic_level & 0xff) / 10.0,
+			(unsigned)devc->logic_level);
+	else
+		sr_info("VTH apply: %.3f V → DAC %u (HSADC0 cal LUT)",
+			devc->vth, (unsigned)devc->logic_level);
 	return ch32_cmd(devc, CMD_SET_LOGIC_LEVEL, p, 2, NULL, NULL);
 }
 
