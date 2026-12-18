@@ -453,10 +453,14 @@ static void ch32_apply_model_name(struct sr_dev_inst *sdi,
 }
 
 /*
- * Primary: firmware PID
+ * Primary: the real link. If libusb reports SuperSpeed (or SuperSpeed+),
+ * that wins over the PID: some firmware keeps PID 0x5537 on a USB3 link
+ * (e.g. WeAct Studio Logic Analyzer V2), and going by the PID alone
+ * showed it as USB2.0 and limited its sample rates.
+ * Otherwise the firmware PID decides:
  *   0x5537 → USB2.0 High-Speed
  *   0x5538 → USB3.0 SuperSpeed
- * Fallback: libusb_get_device_speed / bcdUSB if PID unknown.
+ * Fallback: bcdUSB / libusb_get_device_speed if the PID is unknown.
  */
 static void ch32_update_usb_speed(struct ch32_context *devc)
 {
@@ -479,18 +483,17 @@ static void ch32_update_usb_speed(struct ch32_context *devc)
 		pid = devc->usb_pid;
 	}
 
-	if (pid == CH32_PID_USB3) {
+	if (sp_lib == LIBUSB_SPEED_SUPER ||
+	    sp_lib == LIBUSB_SPEED_SUPER_PLUS) {
+		/* The link itself is SuperSpeed: this wins over the PID */
+		sp = sp_lib;
+	} else if (pid == CH32_PID_USB3) {
 		/* USB3 stack enumeration: treat as SuperSpeed for rate/UI */
 		sp = LIBUSB_SPEED_SUPER;
-		if (sp_lib == LIBUSB_SPEED_SUPER_PLUS)
-			sp = LIBUSB_SPEED_SUPER_PLUS;
 	} else if (pid == CH32_PID_USB2) {
 		sp = LIBUSB_SPEED_HIGH;
 		if (sp_lib == LIBUSB_SPEED_FULL)
 			sp = LIBUSB_SPEED_FULL;
-	} else if (sp_lib == LIBUSB_SPEED_SUPER ||
-		   sp_lib == LIBUSB_SPEED_SUPER_PLUS) {
-		sp = sp_lib;
 	} else if ((bcd >> 8) >= 3) {
 		sp = LIBUSB_SPEED_SUPER;
 	} else if ((bcd >> 8) == 2) {
@@ -2015,7 +2018,7 @@ static GSList *hw_scan(GSList *options)
 			sdi->priv = devc;
 			devc->sdi = sdi;
 			sdi->handle = (ds_device_handle)devc->usb_dev;
-			/* USB2/USB3 decided by PID (5537/5538) */
+			/* USB2/USB3: the real link first, then the PID (5537/5538) */
 			ch32_update_usb_speed(devc);
 			/* default 100M on USB3; USB2 will clamp in map */
 			ch32_map_samplerate(devc, SR_MHZ(100));
