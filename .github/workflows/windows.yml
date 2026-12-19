@@ -9,10 +9,17 @@ on:
   push:
     branches: [main, ch32-usb-overrun]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag to update with this build (e.g. AllLogic); empty = build only
+        required: false
+        default: ''
 
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write          # only used by the "Update release" step
     steps:
       - uses: actions/checkout@v4
 
@@ -126,3 +133,22 @@ jobs:
           name: ALLLOGIC-win64-${{ github.sha }}
           path: dist/ALLLOGIC-*-win64/
           if-no-files-found: error
+
+      # Manual run with release_tag set: point the tag at this commit and
+      # replace the release's zip with this build.
+      - name: Update release
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          $zip = (Get-Item dist/ALLLOGIC-*-win64.zip | Select-Object -First 1).FullName
+          $asset = "ALLLOGIC-win64-$env:GITHUB_SHA.zip"
+          Copy-Item $zip $asset
+          git tag -f $env:TAG $env:GITHUB_SHA
+          git push -f origin "refs/tags/$($env:TAG)"
+          $old = gh release view $env:TAG --json assets --jq '.assets[].name'
+          foreach ($a in $old) { if ($a) { gh release delete-asset $env:TAG $a -y } }
+          gh release upload $env:TAG $asset
+          Write-Host "Release $env:TAG now at $env:GITHUB_SHA with $asset"
